@@ -1,5 +1,7 @@
 # botRD
 
+[![Test, build and deploy botRD](https://github.com/nulllexx/botRD/actions/workflows/deploy.yml/badge.svg)](https://github.com/nulllexx/botRD/actions/workflows/deploy.yml)
+
 A Discord forum gatekeeper written in Rust and built to use very little memory: it runs as one small native binary on a single thread and uses about 6 MB of RAM
 
 ## Commands
