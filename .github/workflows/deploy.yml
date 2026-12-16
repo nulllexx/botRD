@@ -6,6 +6,10 @@ name: Test, build and deploy botRD
 on:
   push:
     branches: ["**"]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE*'
+      - '**/.gitignore'
   workflow_dispatch:
     inputs:
       image_tag:
