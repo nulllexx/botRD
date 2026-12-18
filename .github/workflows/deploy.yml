@@ -31,15 +31,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-
-      # The #[ignore]d test talks to Discord's live API, so it stays out of CI.
-      - name: Tests
-        run: cargo test --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: python -m pip install --only-binary=:all: -r requirements.txt
+      - run: python -m unittest discover -s tests
 
   build-and-push:
     needs: test
@@ -142,13 +139,14 @@ jobs:
         uses: appleboy/ssh-action@v1.0.3
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          BSMP_CONFIG_B64: ${{ secrets.BSMP_CONFIG_B64 }}
           BOTRD_IMAGE: ${{ steps.image.outputs.ref }}
         with:
           host: ${{ secrets.REMOTE_HOST }}
           username: ${{ secrets.REMOTE_USER }}
           key: ${{ secrets.REMOTE_SSH_KEY }}
           port: 2222
-          envs: DISCORD_TOKEN,BOTRD_IMAGE
+          envs: DISCORD_TOKEN,BSMP_CONFIG_B64,BOTRD_IMAGE
           script: |
             set -e
             mkdir -p /home/useradmin/botrd/data
@@ -160,9 +158,14 @@ jobs:
               exit 1
             fi
 
+            if [ -z "$BSMP_CONFIG_B64" ]; then
+              echo "::error::BSMP_CONFIG_B64 secret is empty."
+              exit 1
+            fi
+
             # Durable, so a human running docker-compose here later resolves the same image and token.
             umask 077
-            printf 'BOTRD_IMAGE=%s\nDISCORD_TOKEN=%s\n' "$BOTRD_IMAGE" "$DISCORD_TOKEN" > .env
+            printf 'BOTRD_IMAGE=%s\nDISCORD_TOKEN=%s\nBSMP_CONFIG_B64=%s\n' "$BOTRD_IMAGE" "$DISCORD_TOKEN" "$BSMP_CONFIG_B64" > .env
 
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
             docker-compose pull bot

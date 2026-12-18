@@ -1,0 +1,178 @@
+[
+  {
+    "name": "setup",
+    "description": "Choose the forum to manage and the default members role",
+    "options": [
+      {
+        "type": 7,
+        "name": "forum",
+        "description": "Forum channel to manage",
+        "required": true,
+        "channel_types": [
+          15
+        ]
+      },
+      {
+        "type": 8,
+        "name": "role",
+        "description": "Default members role",
+        "required": true
+      }
+    ],
+    "default_member_permissions": "32",
+    "contexts": [
+      0
+    ]
+  },
+  {
+    "name": "open",
+    "description": "Open the forum to members in the given phase",
+    "options": [
+      {
+        "type": 4,
+        "name": "phase",
+        "description": "Which phase",
+        "required": true,
+        "choices": [
+          {
+            "name": "Phase 1",
+            "value": 1
+          },
+          {
+            "name": "Phase 2",
+            "value": 2
+          }
+        ]
+      }
+    ],
+    "default_member_permissions": "32",
+    "contexts": [
+      0
+    ]
+  },
+  {
+    "name": "close",
+    "description": "Make the forum read-only for members",
+    "default_member_permissions": "32",
+    "contexts": [
+      0
+    ]
+  },
+  {
+    "name": "status",
+    "description": "Show the forum settings and both blocklists",
+    "default_member_permissions": "32",
+    "contexts": [
+      0
+    ]
+  },
+  {
+    "name": "blocklist",
+    "description": "Manage the per-phase blocklists",
+    "options": [
+      {
+        "type": 1,
+        "name": "add",
+        "description": "Block words or a tag in a phase",
+        "options": [
+          {
+            "type": 4,
+            "name": "phase",
+            "description": "Which phase",
+            "required": true,
+            "choices": [
+              {
+                "name": "Phase 1",
+                "value": 1
+              },
+              {
+                "name": "Phase 2",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "type": 3,
+            "name": "type",
+            "description": "Block a word or a forum tag",
+            "required": true,
+            "choices": [
+              {
+                "name": "word",
+                "value": "word"
+              },
+              {
+                "name": "tag",
+                "value": "tag"
+              }
+            ]
+          },
+          {
+            "type": 3,
+            "name": "value",
+            "description": "Word(s) (comma-separated) or tag name",
+            "required": true,
+            "autocomplete": true
+          }
+        ]
+      },
+      {
+        "type": 1,
+        "name": "remove",
+        "description": "Unblock words or a tag in a phase",
+        "options": [
+          {
+            "type": 4,
+            "name": "phase",
+            "description": "Which phase",
+            "required": true,
+            "choices": [
+              {
+                "name": "Phase 1",
+                "value": 1
+              },
+              {
+                "name": "Phase 2",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "type": 3,
+            "name": "type",
+            "description": "Block a word or a forum tag",
+            "required": true,
+            "choices": [
+              {
+                "name": "word",
+                "value": "word"
+              },
+              {
+                "name": "tag",
+                "value": "tag"
+              }
+            ]
+          },
+          {
+            "type": 3,
+            "name": "value",
+            "description": "Word(s) (comma-separated) or tag name",
+            "required": true,
+            "autocomplete": true
+          }
+        ]
+      }
+    ],
+    "default_member_permissions": "32",
+    "contexts": [
+      0
+    ]
+  },
+  {
+    "name": "help",
+    "description": "Show a private guide to this server’s bot commands",
+    "contexts": [
+      0
+    ]
+  }
+]

@@ -1,7 +1,6 @@
-.git
-.github
-deploy
-target
-.env
-data.json
-data.json.tmp
+*
+!requirements.txt
+!botrd/
+!botrd/*.py
+!botrd/commands.json
+botrd/__pycache__/

@@ -3,7 +3,7 @@
 # Deliberately not a service in apiRD's docker-compose.yml: apiRD's deploy copies its own compose
 # file over /home/useradmin/docker/docker-compose.yml on every push, which would drop this service.
 #
-# BOTRD_IMAGE and DISCORD_TOKEN come from the .env next to this file, written by the deploy workflow.
+# BOTRD_IMAGE, DISCORD_TOKEN and BSMP_CONFIG_B64 come from the .env next to this file, written by the deploy workflow.
 services:
   bot:
     image: ${BOTRD_IMAGE}
@@ -11,6 +11,7 @@ services:
     restart: unless-stopped
     environment:
       - DISCORD_TOKEN=${DISCORD_TOKEN}
+      - BSMP_CONFIG_B64=${BSMP_CONFIG_B64}
       - DATA_FILE=/data/data.json
     volumes:
       - /home/useradmin/botrd/data:/data
@@ -30,7 +31,6 @@ services:
     # (tmp + rename), so stopping it never leaves a half-written data.json.
     init: true
     stop_grace_period: 5s
-    # ~6 MB in practice; the cap only guards the host against a runaway.
     mem_limit: 64m
     logging:
       driver: json-file
