@@ -1,0 +1,72 @@
+[
+  {
+    "name": "mute",
+    "description": "Mute a member",
+    "options": [
+      {
+        "type": 6,
+        "name": "member",
+        "description": "Member to moderate",
+        "required": true
+      },
+      {
+        "type": 4,
+        "name": "duration",
+        "description": "Timeout in minutes",
+        "required": true,
+        "min_value": 1,
+        "max_value": 40320
+      },
+      {
+        "type": 3,
+        "name": "reason",
+        "description": "Reason for moderation",
+        "required": true,
+        "max_length": 512
+      }
+    ]
+  },
+  {
+    "name": "kick",
+    "description": "Kick a member",
+    "options": [
+      {
+        "type": 6,
+        "name": "member",
+        "description": "Member to moderate",
+        "required": true
+      },
+      {
+        "type": 3,
+        "name": "reason",
+        "description": "Reason for moderation",
+        "required": true,
+        "max_length": 512
+      }
+    ]
+  },
+  {
+    "name": "ban",
+    "description": "Ban a member",
+    "options": [
+      {
+        "type": 6,
+        "name": "member",
+        "description": "Member to moderate",
+        "required": true
+      },
+      {
+        "type": 3,
+        "name": "reason",
+        "description": "Reason for moderation",
+        "required": true,
+        "max_length": 512
+      }
+    ]
+  },
+  {
+    "name": "setupapplications",
+    "default_member_permissions": "8",
+    "description": "Post the Staff and Developer application panel"
+  }
+]

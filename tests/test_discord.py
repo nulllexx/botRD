@@ -1,67 +1,56 @@
+import os
+import subprocess
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
 
-import aiohttp
-from aiohttp import web
-from aiohttp.test_utils import TestServer
-import msgspec
-
-from botrd.discord import Discord
+from server import Server
 
 
-class Transport(unittest.IsolatedAsyncioTestCase):
+class Transport(Server):
+    async def test_large_gateway_message(self):
+        await self.message("a" * 100000 + " bad")
+        await self.thread()
+        await self.call("DELETE", "/channels/12")
+        await self.call("POST", "/users/@me/channels")
+        dm = (await self.call("POST", "/channels/77/messages"))[0]
+        self.assertTrue(dm["content"].endswith("…"))
+        self.assertLessEqual(len(dm["content"]), 2000)
+
     async def test_pool_and_rate_limit(self):
-        connections = []
-
-        async def handler(request):
-            connections.append(request.transport)
-            if len(connections) == 1:
-                return web.json_response({"retry_after": 0}, status=429)
-            return web.json_response({"reason": request.headers.get("X-Audit-Log-Reason")})
-
-        app = web.Application()
-        app.router.add_get("/gateway", handler)
-        async with TestServer(app) as server, aiohttp.ClientSession() as session:
-            client = Discord(session, "dummy")
-            with patch("botrd.discord.API", str(server.make_url("/")).rstrip("/")):
-                result = await client.api("GET", "/gateway", reason="a é")
-                self.assertEqual(result["reason"], "a%20%C3%A9")
-                await client.api("GET", "/gateway")
-        self.assertEqual(len(connections), 3)
-        self.assertEqual(len(set(connections)), 1)
+        path = "/channels/10/permissions/2"
+        self.responses["PUT", path] = 429, {"retry_after": .25}
+        await self.send("INTERACTION_CREATE", type=2, guild_id="1", id="12", token="dummy",
+                        member=dict(user=dict(username="é")), data=dict(name="close"))
+        body, reason, first = await self.call("PUT", path)
+        self.assertEqual(reason, "Closed by é")
+        await self.ws.send_json(dict(op=1))
+        self.assertEqual((await self.packet())["d"], self.sequence)
+        self.responses["PUT", path] = 204, None
+        self.assertIs((await self.call("PUT", path))[2], first)
+        await self.call("POST", "/interactions/12/dummy/callback")
 
     async def test_resume_and_invalid_session(self):
-        packets = []
-        events = []
+        await self.ws.send_json(dict(op=1))
+        self.assertEqual((await self.packet())["d"], self.sequence)
+        await self.ws.send_json(dict(op=7))
+        packet = await self.packet()
+        self.assertEqual(packet["op"], 6)
+        self.assertEqual(packet["d"]["seq"], self.sequence)
+        await self.ws.send_json(dict(op=9, d=False))
+        self.assertEqual((await self.packet())["op"], 2)
 
-        async def gateway(request):
-            ws = web.WebSocketResponse()
-            await ws.prepare(request)
-            await ws.send_json({"op": 10, "d": {"heartbeat_interval": 40000}})
-            packets.append(await ws.receive_json())
-            if len(packets) == 1:
-                await ws.send_json({"op": 0, "t": "READY", "s": 7, "d": {
-                    "session_id": "session", "resume_gateway_url": url}})
-                await ws.send_json({"op": 1, "d": None})
-                packets.append(await ws.receive_json())
-                await ws.send_json({"op": 7, "d": None})
-            else:
-                await ws.send_json({"op": 9, "d": False})
-            await ws.receive()
-            return ws
 
-        def dispatch(name, raw):
-            events.append((name, msgspec.json.decode(raw)["session_id"]))
-
-        app = web.Application()
-        app.router.add_get("/", gateway)
-        async with TestServer(app) as server, aiohttp.ClientSession() as session:
-            url = str(server.make_url("/").with_scheme("ws"))
-            client = Discord(session, "dummy")
-            with patch("botrd.discord.GATEWAY", url), patch("botrd.discord.random.random", return_value=0.5):
-                await client.connection(dispatch)
-                await client.connection(dispatch)
-            self.assertIsNone(client.resume)
-        self.assertEqual(events, [("READY", "session")])
-        self.assertEqual([p["op"] for p in packets], [2, 1, 6])
-        self.assertEqual(packets[2]["d"]["seq"], 7)
+class Startup(unittest.TestCase):
+    def test_invalid_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.json"
+            path.write_text("{bad")
+            for token, config, expected in [("", "", "DISCORD_TOKEN"), ("fake", "invalid", "BSMP_CONFIG_B64"),
+                                            ("fake", "", "settings")]:
+                result = subprocess.run([Path("target/botrd").resolve()], cwd=tmp, timeout=5,
+                                        env=dict(os.environ, DATA_FILE=str(path), DISCORD_TOKEN=token, BSMP_CONFIG_B64=config),
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stdout + result.stderr)
+                self.assertEqual(path.read_text(), "{bad")

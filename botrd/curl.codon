@@ -1,0 +1,397 @@
+"""Adapted from curl(1).codon. One active transfer per reusable session."""
+import asyncio
+import json
+
+from C import curl_multi_init() -> cobj
+from C import curl_multi_cleanup(cobj) -> i32
+from C import curl_multi_add_handle(cobj, cobj) -> i32
+from C import curl_multi_remove_handle(cobj, cobj) -> i32
+from C import curl_multi_perform(cobj, Ptr[i32]) -> i32
+from C import curl_multi_info_read(cobj, Ptr[i32]) -> cobj
+
+@tuple
+class _Message:
+    kind: i32
+    handle: cobj
+    result: i32
+
+async def perform(multi, handle):
+    # Let the gateway and other requests run while waiting for socket I/O.
+    if curl_multi_add_handle(multi, handle) != i32(0):
+        return i32(2)
+    running = i32(1)
+    while running != i32(0):
+        if curl_multi_perform(multi, __ptr__(running)) != i32(0):
+            return i32(2)
+        if running != i32(0):
+            await asyncio.sleep(0.01)
+    message = curl_multi_info_read(multi, __ptr__(running))
+    return Ptr[_Message](message)[0].result if message else i32(2)
+
+
+# ---------------------------------------------------------------------------
+# libc / libcurl bindings
+# ---------------------------------------------------------------------------
+
+from C import malloc(int) -> cobj
+from C import realloc(cobj, int) -> cobj
+from C import free(cobj)
+from C import memcpy(cobj, cobj, int) -> cobj
+
+from C import curl_global_init(int) -> i32
+from C import curl_easy_init() -> cobj
+from C import curl_easy_reset(cobj)
+from C import curl_easy_cleanup(cobj)
+from C import curl_easy_perform(cobj) -> i32
+from C import curl_easy_setopt(cobj, i32, ...) -> i32
+from C import curl_easy_getinfo(cobj, i32, ...) -> i32
+from C import curl_easy_strerror(i32) -> cobj
+from C import curl_easy_escape(cobj, cobj, i32) -> cobj
+from C import curl_free(cobj)
+from C import curl_slist_append(cobj, cobj) -> cobj
+from C import curl_slist_free_all(cobj)
+
+# CURLoption ids (long = +0, string/pointer = +10000, callback = +20000, off_t = +30000)
+_OPT_WRITEDATA = i32(10001)
+_OPT_URL = i32(10002)
+_OPT_PROXY = i32(10004)
+_OPT_USERPWD = i32(10005)
+_OPT_ERRORBUFFER = i32(10010)
+_OPT_USERAGENT = i32(10018)
+_OPT_HTTPHEADER = i32(10023)
+_OPT_HEADERDATA = i32(10029)
+_OPT_CUSTOMREQUEST = i32(10036)
+_OPT_CAINFO = i32(10065)
+_OPT_ACCEPT_ENCODING = i32(10102)
+_OPT_COPYPOSTFIELDS = i32(10165)
+_OPT_WRITEFUNCTION = i32(20011)
+_OPT_HEADERFUNCTION = i32(20079)
+_OPT_POSTFIELDSIZE_LARGE = i32(30120)
+_OPT_NOBODY = i32(44)
+_OPT_FOLLOWLOCATION = i32(52)
+_OPT_SSL_VERIFYPEER = i32(64)
+_OPT_MAXREDIRS = i32(68)
+_OPT_HTTPGET = i32(80)
+_OPT_SSL_VERIFYHOST = i32(81)
+_OPT_NOSIGNAL = i32(99)
+_OPT_TIMEOUT_MS = i32(155)
+_OPT_CONNECTTIMEOUT_MS = i32(156)
+
+# CURLINFO ids
+_INFO_EFFECTIVE_URL = i32(0x100000 + 1)
+_INFO_RESPONSE_CODE = i32(0x200000 + 2)
+_INFO_TOTAL_TIME = i32(0x300000 + 3)
+
+_CURL_GLOBAL_DEFAULT = 3
+_ERRBUF_SIZE = 256
+
+_initialized = False
+
+def _global_init():
+    global _initialized
+    if not _initialized:
+        curl_global_init(_CURL_GLOBAL_DEFAULT)
+        _initialized = True
+
+# ---------------------------------------------------------------------------
+# Growable buffer libcurl writes into (malloc-backed so the GC never frees it
+# mid-transfer; copied into GC-owned bytes afterwards)
+# ---------------------------------------------------------------------------
+
+@tuple
+class _Buf:
+    data: cobj
+    size: int
+    cap: int
+
+def _buf_new() -> Ptr[_Buf]:
+    p = Ptr[_Buf](malloc(24))
+    p[0] = _Buf(cobj(), 0, 0)
+    return p
+
+def _buf_take(p: Ptr[_Buf]) -> bytes:
+    b = p[0]
+    mem = Ptr[u8](b.size if b.size > 0 else 1)
+    if b.size > 0:
+        memcpy(mem.as_byte(), b.data, b.size)
+    if b.data:
+        free(b.data)
+    free(p.as_byte())
+    return bytes(mem, b.size)
+
+def _write_cb(ptr: cobj, size: int, nmemb: int, userdata: cobj) -> int:
+    n = size * nmemb
+    p = Ptr[_Buf](userdata)
+    b = p[0]
+    need = b.size + n
+    data = b.data
+    cap = b.cap
+    if need > cap:
+        newcap = cap * 2 if cap > 0 else 16384
+        while newcap < need:
+            newcap *= 2
+        data = realloc(data, newcap)
+        if not data:
+            return 0                     # short count -> libcurl aborts the transfer
+        cap = newcap
+    memcpy(data + b.size, ptr, n)
+    p[0] = _Buf(data, need, cap)
+    return n
+
+# ---------------------------------------------------------------------------
+# Public types
+# ---------------------------------------------------------------------------
+
+class CurlError(Exception):
+    code: int
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+class HTTPError(Exception):
+    status: int
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+class Response:
+    status: int
+    content: bytes
+    headers: Dict[str, str]
+    raw_headers: List[str]
+    url: str
+    elapsed: float
+
+    def __init__(self, status: int, content: bytes, headers: Dict[str, str],
+                 raw_headers: List[str], url: str, elapsed: float):
+        self.status = status
+        self.content = content
+        self.headers = headers
+        self.raw_headers = raw_headers
+        self.url = url
+        self.elapsed = elapsed
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", "replace")
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status < 400
+
+    def json(self):
+        return json.loads(self.text)
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise HTTPError(self.status, f"HTTP {self.status} for {self.url}")
+
+    def __repr__(self) -> str:
+        return f"<Response [{self.status}]>"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _cstr(p: cobj) -> str:
+    """Copy a NUL-terminated C string (UTF-8) into a Codon str."""
+    return str.from_ptr(p) if p else ""
+
+def _check(rc: i32, errbuf: Ptr[byte]):
+    if int(rc) != 0:
+        msg = _cstr(curl_easy_strerror(rc))
+        detail = _cstr(errbuf.as_byte())
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise CurlError(int(rc), msg)
+
+def _parse_headers(raw: bytes) -> Tuple[Dict[str, str], List[str]]:
+    d = Dict[str, str]()
+    lines = List[str]()
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        line = line.rstrip("\r")
+        if not line:
+            continue
+        lines.append(line)
+        if line.startswith("HTTP/"):
+            d.clear()                    # a new response block (e.g. after a redirect)
+            continue
+        i = line.find(":")
+        if i > 0:
+            d[line[:i].strip().lower()] = line[i + 1:].strip()
+    return d, lines
+
+def _escape(h: cobj, s: str) -> str:
+    b = s.encode("utf-8")
+    out = curl_easy_escape(h, b._ptr.as_byte(), i32(len(b)))
+    r = _cstr(out)
+    curl_free(out)
+    return r
+
+def _urlencode(h: cobj, fields: Dict[str, str]) -> str:
+    return "&".join(f"{_escape(h, k)}={_escape(h, v)}" for k, v in fields.items())
+
+def _build_url(h: cobj, url: str, params: Optional[Dict[str, str]]) -> str:
+    if params is None or len(params) == 0:
+        return url
+    return url + ("&" if "?" in url else "?") + _urlencode(h, params)
+
+# ---------------------------------------------------------------------------
+# Session: one reusable curl handle
+# ---------------------------------------------------------------------------
+
+class Session:
+    _multi: cobj
+    _h: cobj
+    headers: Dict[str, str]     # sent with every request (per-request headers override)
+    timeout: float              # whole request, seconds (0 = no limit)
+    connect_timeout: float
+    follow_redirects: bool
+    max_redirects: int
+    verify: bool                # TLS certificate + hostname verification
+    ca_bundle: str              # path to a CA bundle; "" = libcurl default
+    proxy: str                  # "" = libcurl default (honours https_proxy / no_proxy env vars)
+    user_agent: str
+    auth: str                   # "user:password" for HTTP basic auth; "" = none
+
+    def __init__(self,
+                 headers: Optional[Dict[str, str]] = None,
+                 timeout: float = 30.0,
+                 connect_timeout: float = 10.0,
+                 follow_redirects: bool = True,
+                 max_redirects: int = 10,
+                 verify: bool = True,
+                 ca_bundle: str = "",
+                 proxy: str = "",
+                 user_agent: str = "codon-curl/1.0",
+                 auth: str = ""):
+        _global_init()
+        self._h = curl_easy_init()
+        if not self._h:
+            raise CurlError(-1, "curl_easy_init failed")
+        self._multi = curl_multi_init()
+        if not self._multi:
+            curl_easy_cleanup(self._h)
+            raise CurlError(-1, "curl_multi_init failed")
+        self.headers = headers if headers is not None else Dict[str, str]()
+        self.timeout = timeout
+        self.connect_timeout = connect_timeout
+        self.follow_redirects = follow_redirects
+        self.max_redirects = max_redirects
+        self.verify = verify
+        self.ca_bundle = ca_bundle
+        self.proxy = proxy
+        self.user_agent = user_agent
+        self.auth = auth
+
+    def close(self):
+        if self._h:
+            curl_multi_cleanup(self._multi)
+            curl_easy_cleanup(self._h)
+            self._h = cobj()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self):
+        self.close()
+
+    async def request(self, method: str, url: str,
+                params: Optional[Dict[str, str]] = None,
+                headers: Optional[Dict[str, str]] = None,
+                data = None,
+                timeout: Optional[float] = None):
+        """data may be None, a str (sent as UTF-8) or bytes."""
+        if not self._h:
+            raise CurlError(-1, "session is closed")
+        h = self._h
+        curl_easy_reset(h)               # clears options, keeps the connection cache
+
+        method = method.upper()
+        full_url = _build_url(h, url, params)
+        errbuf = Ptr[byte](_ERRBUF_SIZE)
+        errbuf[0] = byte(0)
+
+        # libcurl copies every string option and slist entry, so temporaries are fine
+        curl_easy_setopt(h, _OPT_ERRORBUFFER, errbuf.as_byte())
+        curl_easy_setopt(h, _OPT_URL, full_url.c_str())
+        curl_easy_setopt(h, _OPT_NOSIGNAL, 1)
+        curl_easy_setopt(h, _OPT_ACCEPT_ENCODING, "".c_str())   # any compression libcurl supports
+        curl_easy_setopt(h, _OPT_USERAGENT, self.user_agent.c_str())
+
+        t = self.timeout if timeout is None else timeout
+        curl_easy_setopt(h, _OPT_TIMEOUT_MS, int(t * 1000.0))
+        curl_easy_setopt(h, _OPT_CONNECTTIMEOUT_MS, int(self.connect_timeout * 1000.0))
+        curl_easy_setopt(h, _OPT_FOLLOWLOCATION, 1 if self.follow_redirects else 0)
+        curl_easy_setopt(h, _OPT_MAXREDIRS, self.max_redirects)
+        curl_easy_setopt(h, _OPT_SSL_VERIFYPEER, 1 if self.verify else 0)
+        curl_easy_setopt(h, _OPT_SSL_VERIFYHOST, 2 if self.verify else 0)
+        if self.ca_bundle:
+            curl_easy_setopt(h, _OPT_CAINFO, self.ca_bundle.c_str())
+        if self.proxy:
+            curl_easy_setopt(h, _OPT_PROXY, self.proxy.c_str())
+        if self.auth:
+            curl_easy_setopt(h, _OPT_USERPWD, self.auth.c_str())
+
+        # Method
+        if method == "GET":
+            curl_easy_setopt(h, _OPT_HTTPGET, 1)
+        elif method == "HEAD":
+            curl_easy_setopt(h, _OPT_NOBODY, 1)
+        else:
+            curl_easy_setopt(h, _OPT_CUSTOMREQUEST, method.c_str())
+
+        # Body (branch picked at compile time from the argument's type).
+        # COPYPOSTFIELDS makes libcurl take its own copy of the bytes.
+        body = bytes()
+        if isinstance(data, str):
+            body = data.encode("utf-8")
+        elif isinstance(data, bytes):
+            body = data
+        if body:
+            curl_easy_setopt(h, _OPT_POSTFIELDSIZE_LARGE, len(body))
+            curl_easy_setopt(h, _OPT_COPYPOSTFIELDS, body._ptr.as_byte())
+
+        # Headers: session defaults, then per-request overrides (case-insensitive)
+        merged = Dict[str, str]()
+        for k, v in self.headers.items():
+            merged[k.lower()] = f"{k}: {v}"
+        if headers is not None:
+            for k, v in headers.items():
+                merged[k.lower()] = f"{k}: {v}"
+        slist = cobj()
+        for line in merged.values():
+            slist = curl_slist_append(slist, line.c_str())
+        if slist:
+            curl_easy_setopt(h, _OPT_HTTPHEADER, slist)
+
+        # Response capture
+        body_buf = _buf_new()
+        hdr_buf = _buf_new()
+        cb = Function[[cobj, int, int, cobj], int](_write_cb).__raw__()
+        curl_easy_setopt(h, _OPT_WRITEFUNCTION, cb)
+        curl_easy_setopt(h, _OPT_WRITEDATA, body_buf.as_byte())
+        curl_easy_setopt(h, _OPT_HEADERFUNCTION, cb)
+        curl_easy_setopt(h, _OPT_HEADERDATA, hdr_buf.as_byte())
+
+        rc = await perform(self._multi, h)
+        curl_multi_remove_handle(self._multi, h)
+
+        status = 0
+        elapsed = 0.0
+        eff = cobj()
+        curl_easy_getinfo(h, _INFO_RESPONSE_CODE, __ptr__(status))
+        curl_easy_getinfo(h, _INFO_TOTAL_TIME, __ptr__(elapsed))
+        curl_easy_getinfo(h, _INFO_EFFECTIVE_URL, __ptr__(eff))
+        final_url = _cstr(eff) if eff else full_url
+
+        content = _buf_take(body_buf)
+        raw = _buf_take(hdr_buf)
+        if slist:
+            curl_slist_free_all(slist)
+        _check(rc, errbuf)
+
+        hdrs, lines = _parse_headers(raw)
+        return Response(status, content, hdrs, lines, final_url, elapsed)

@@ -1,0 +1,134 @@
+import asyncio
+from applications import CONTROLS, authorized, field, roles, timestamp
+from state import Bot, NO_MENTIONS
+from discord import JSON, obj, string
+
+NAMES = {"mute", "kick", "ban", "setupapplications"}
+KEYWORDS = [phrase for subject in ["season", "theme"] for phrase in [
+    f"{subject} suggestion", f"suggestion for a {subject}", f"suggest a {subject}",
+    f"new {subject}", f"{subject} idea"]]
+
+def wrong_channel(title, body):
+    text = f"{title} {body}".lower()
+    return any(keyword in text for keyword in KEYWORDS)
+
+def rank(positions, member, gid):
+    # Lower snowflake wins a tie. The everyone role always ranks last.
+    level = (-1, 0)
+    for key in roles(member):
+        if key != gid:
+            level = max(level, (positions[key], -int(key)))
+    return level
+
+@extend
+class Bot:
+    def update_role(self, role):
+        key = string(role, "id")
+        self.admin_roles.discard(key)
+        if int(string(role, "permissions")) & 8:
+            self.admin_roles.add(key)
+
+    def staff(self, msg):
+        keys = roles(msg.get("member", obj()))
+        return (not msg["author"].get("bot") and
+                (string(msg["author"], "id") == self.owner or self.setting("STAFF_TEAM_ROLE_ID") in keys
+                 or self.gid in self.admin_roles or any(k in self.admin_roles for k in keys)))
+
+    async def community_interaction(self, event):
+        if not self.gid or string(event, "guild_id") != self.gid:
+            return
+        data = event["data"]
+        name, custom = string(data, "name"), string(data, "custom_id")
+        if not ((int(event["type"]) == 2 and name in NAMES) or
+                (int(event["type"]) == 3 and custom in CONTROLS)):
+            return
+        token = string(event, "token")
+        await self.client.api("POST", f"/interactions/{string(event,'id')}/{token}/callback",
+                              obj(type=5, data=obj(flags=64)))
+        try:
+            if custom:
+                result = await self.handle(event)
+            elif name == "setupapplications":
+                if authorized(event["member"]):
+                    result = await self.panel()
+                else:
+                    result = "Only administrators can post the application panel."
+            else:
+                result = await self.moderate_member(event, name)
+        except Exception as exc:
+            print("Community interaction failed", exc)
+            result = "The request failed. Check bot permissions and server configuration."
+        await self.client.api("PATCH", f"/webhooks/{string(event,'application_id')}/{token}/messages/@original",
+                              obj(content=result, allowed_mentions=NO_MENTIONS))
+
+    async def moderate_member(self, event, name):
+        role = self.setting("MOD_ROLE_ID" if name == "ban" else "STAFF_TEAM_ROLE_ID")
+        actor = event["member"]
+        if not authorized(actor, role):
+            return "You do not have permission to use this command."
+        opts = {string(item,"name"): item["value"] for item in event["data"]["options"].values()}
+        target = opts["member"].as_str()
+        user = string(actor["user"], "id")
+        guild = f"/guilds/{self.gid}"
+        if target in (user, self.me):
+            return "You cannot moderate yourself or this bot."
+        info, member, me = await asyncio.gather(
+            self.client.api("GET", guild), self.client.api("GET", f"{guild}/members/{target}"),
+            self.client.api("GET", f"{guild}/members/{self.me}"))
+        positions = {string(r,"id"): int(r["position"]) for r in info["roles"].values()}
+        level = rank(positions, member, self.gid)
+        if target == info["owner_id"].as_str() or any(
+                level >= rank(positions, m, self.gid) for m in [actor, me]):
+            return "You cannot moderate this member due to role hierarchy."
+        reason = opts["reason"].as_str()
+        path = f"{guild}/members/{target}"
+        fields = [field("Member", f"<@{target}> ({target})"),
+                  field("Moderator", f"<@{user}> ({user})"), field("Reason", reason)]
+        if name == "mute":
+            minutes = int(opts["duration"])
+            if not 1 <= minutes <= 40320:
+                return "Duration must be between 1 and 40320 minutes."
+            await self.client.api("PATCH", path, obj(communication_disabled_until=timestamp(minutes)), reason)
+            fields.append(field("Duration", f"{minutes} minutes"))
+        elif name == "kick":
+            await self.client.api("DELETE", path, reason=reason)
+        elif name == "ban":
+            await self.client.api("PUT", f"{guild}/bans/{target}", obj(delete_message_seconds=0), reason)
+        embed = obj(title=f"Moderation | {name.upper()}", color=0xE74C3C,
+                    timestamp=timestamp(), fields=fields)
+        result = f"Completed {name} for <@{target}>."
+        try:
+            await self.client.api("POST", f"/channels/{self.setting('MOD_LOG_CHANNEL_ID')}/messages",
+                                  obj(embeds=[embed], allowed_mentions=NO_MENTIONS))
+        except Exception:
+            print("Moderation log delivery failed")
+            result += " Could not send the moderation log."
+        return result
+
+    async def tag(self, key, label, check_stars=False):
+        lock = "thread:" + key
+        await self.acquire(lock)
+        try:
+            path = f"/channels/{key}"
+            thread = await self.client.api("GET", path)
+            forum = self.setting("FORUM_CHANNEL_ID")
+            if string(thread,"parent_id") != forum:
+                return
+            tag = ""
+            for k,v in self.tags(forum).items():
+                if v == label:
+                    tag = k
+                    break
+            current = [v.as_str() for v in thread.get("applied_tags", JSON.array()).values()]
+            if not tag or tag in current:
+                return
+            if check_stars:
+                msg = await self.client.api("GET", f"{path}/messages/{key}")
+                if not any(string(r["emoji"],"name") == self.setting("STAR_EMOJI") and
+                           int(r["count"]) >= int(self.cfg["REQUIRED_STARS"])
+                           for r in msg.get("reactions", JSON.array()).values()):
+                    return
+            await self.client.api("PATCH", path, obj(applied_tags=current + [tag]),
+                                  f"Automatic forum review: {label}")
+        finally:
+            self.busy.discard(lock)

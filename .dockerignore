@@ -1,6 +1,11 @@
 *
-!requirements.txt
+!Makefile
 !botrd/
-!botrd/*.py
-!botrd/commands.json
+!botrd/*.codon
+!botrd/*.json
 botrd/__pycache__/
+!tests/
+!tests/*.py
+!tests/*.codon
+tests/__pycache__/
+!deploy/check_token.py

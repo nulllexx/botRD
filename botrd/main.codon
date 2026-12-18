@@ -1,0 +1,36 @@
+import asyncio
+import os
+import sys
+from pathlib import Path
+import bot
+from state import Bot
+from settings import Settings, config
+from discord import Client, Gateway
+
+def main():
+    env = Dict[str, str]()
+    path = Path(".env")
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            key, sep, value = line.strip().removeprefix("export ").partition("=")
+            if sep:
+                env.setdefault(key.strip(), value.strip().strip("'\""))
+    token = os.getenv("DISCORD_TOKEN", env.get("DISCORD_TOKEN", ""))
+    if not token:
+        print("DISCORD_TOKEN is not set (put it in .env)")
+        sys.exit(1)
+    try:
+        cfg = config(os.getenv("BSMP_CONFIG_B64", env.get("BSMP_CONFIG_B64", "")))
+    except Exception:
+        print("Invalid BSMP_CONFIG_B64 secret")
+        sys.exit(1)
+    try:
+        settings = Settings(Path(os.getenv("DATA_FILE", env.get("DATA_FILE", "data.json"))))
+    except Exception:
+        print("Cannot read settings. Check DATA_FILE and its JSON format.")
+        sys.exit(1)
+    client = Client(token, "https://discord.com/api/v10")
+    gateway = Gateway(token, "wss://gateway.discord.gg", bool(cfg))
+    asyncio.run(gateway.run(Bot(client, settings, cfg)))
+
+main()

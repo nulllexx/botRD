@@ -1,0 +1,155 @@
+import asyncio
+import commands
+from time import monotonic
+from state import Bot, wait_for
+from settings import Blocklist, clip
+from community import NAMES, wrong_channel
+from discord import JSON, DiscordError, string
+
+@extend
+class Bot:
+    def cache(self, channel):
+        if int(channel["type"]) == 15:
+            self.forums[string(channel, "id")] = channel
+
+    async def dispatch(self, event, data):
+        try:
+            await self.process(event, data)
+        except Exception as exc:
+            print("Failed to process", event, exc, flush=True)
+
+    async def process(self, event, data):
+        gid = string(data, "guild_id")
+        key = string(data, "id")
+        review = bool(self.gid) and self.gid == gid
+        guild = self.settings.guilds.get(gid)
+        if event == "MESSAGE_CREATE":
+            if self.gid and not gid:
+                if self.pending:
+                    self.answer(data)
+                return
+            channel = string(data, "channel_id")
+            body = string(data, "content")
+            if key != channel:
+                if review and "denied t1" in body.lower() and self.staff(data):
+                    await self.tag(channel, self.setting("DENIED_TAG_NAME"))
+                return
+            if key in self.waiting and not self.waiting[key].done():
+                self.waiting[key].set_result(body)
+            elif review or (guild and guild.phase):
+                now = monotonic()
+                while self.early:
+                    first = next(iter(self.early))
+                    if len(self.early) < 512 and self.early[first][0] >= now - 10:
+                        break
+                    del self.early[first]
+                self.early[key] = now, body
+        elif event == "THREAD_CREATE":
+            if not data.get("newly_created") or string(data, "owner_id") == self.me:
+                return
+            parent = string(data, "parent_id")
+            review = review and self.setting("FORUM_CHANNEL_ID") == parent
+            if guild and guild.phase and parent and guild.forum_id == parent:
+                rules = guild.lists[str(guild.phase)]
+                if rules.tags or rules.words or review:
+                    await self.moderate(data, guild.phase, rules, review)
+            elif review:
+                await self.moderate(data, 0, Blocklist(), True)
+        elif event == "MESSAGE_REACTION_ADD" and review:
+            channel = string(data, "channel_id")
+            if (string(data, "user_id") != self.me and channel == string(data, "message_id")
+                    and string(data["emoji"], "name") == self.setting("STAR_EMOJI")):
+                await self.tag(channel, self.setting("ACCEPTED_TAG_NAME"), True)
+        elif event == "INTERACTION_CREATE":
+            if int(data["type"]) == 3 or string(data["data"], "name") in NAMES:
+                await self.community_interaction(data)
+            else:
+                await self.interaction(data)
+        elif event == "GUILD_CREATE":
+            if self.gid and key == self.gid:
+                self.guild_name = string(data, "name", "the server")
+                self.owner = string(data, "owner_id")
+                self.admin_roles.clear()
+                for role in data.get("roles", JSON.array()).values():
+                    self.update_role(role)
+            for channel_data in data.get("channels", JSON.array()).values():
+                self.cache(channel_data)
+        elif review and event in ("GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE"):
+            if "role" in data:
+                self.update_role(data["role"])
+            else:
+                self.admin_roles.discard(string(data, "role_id"))
+        elif event in ("CHANNEL_CREATE", "CHANNEL_UPDATE"):
+            self.cache(data)
+        elif event == "CHANNEL_DELETE" and key in self.forums:
+            del self.forums[key]
+        elif event == "READY":
+            self.me = string(data["user"], "id")
+            self.forums.clear()
+            print("Logged in as", string(data["user"], "username"), flush=True)
+            await self.register(string(data["application"], "id"))
+
+    async def starter(self, key, fetch):
+        if key in self.early:
+            arrival, text = self.early.pop(key)
+            if monotonic() - arrival < 10:
+                return text
+        future = asyncio.get_running_loop().create_future(str)
+        self.waiting[key] = future
+        try:
+            body = await wait_for(future, 1.0, "\x00")
+        finally:
+            del self.waiting[key]
+        if body != "\x00":
+            return body
+        if fetch:
+            data = await self.client.api("GET", f"/channels/{key}/messages/{key}")
+            return string(data, "content")
+        return ""
+
+    async def moderate(self, thread, phase, rules, review):
+        key = string(thread, "id")
+        name, parent = string(thread, "name"), string(thread, "parent_id")
+        body = ""
+        tag = ""
+        for item in thread.get("applied_tags", JSON.array()).values():
+            if item.as_str() in rules.tags:
+                tag = item.as_str()
+                break
+        immediate = True
+        if tag:
+            label = self.tags(parent).get(tag, rules.tags[tag])
+            why = f"uses the tag **{label}**"
+            reason = f"Phase {phase} blocklist: tag {label}"
+        else:
+            if not rules.words and not review:
+                return
+            matcher = rules.matcher
+            word = matcher.find(name)
+            if not word:
+                immediate = False
+                body = await self.starter(key, True)
+                word = matcher.find(body)
+                if not word:
+                    if review and wrong_channel(name, body):
+                        await self.client.api("DELETE", f"/channels/{key}", reason="Automatic review: Wrong channel")
+                    return
+            why = f"contains the blocked word **{word}**"
+            reason = f'Phase {phase} blocklist: word "{word}"'
+        try:
+            await self.client.api("DELETE", f"/channels/{key}", reason=reason)
+        except DiscordError as exc:
+            if exc.status == 404:
+                return
+            raise
+        if immediate:
+            body = await self.starter(key, False)
+        text = (f"Your post **{name}** in <#{parent}> was removed "
+                f"because it {why}, which isn't allowed right now.")
+        if body:
+            text += "\nHere's a copy of what you wrote:\n>>> " + clip(body, 1500)
+        print(f"[{string(thread,'guild_id')}] deleted post {key} ({reason})")
+        try:
+            await self.dm(string(thread, "owner_id"), text)
+        except DiscordError as exc:
+            print("DM failed for post", key, exc)

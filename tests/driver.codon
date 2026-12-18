@@ -1,0 +1,23 @@
+"""Exercise the bot against the test server with fixed fake credentials."""
+import asyncio
+import sys
+from pathlib import Path
+import bot
+from discord import Client, Gateway
+from state import Bot
+from settings import Settings, config, Matcher, clip
+
+rules = Matcher(["ass", "free nitro", "привет", "don't", "c++", "🍆"])
+for text in ["a class act", "free the nitro", "приветствие", "plain c", ""]:
+    assert not rules.find(text)
+for text, expected in [("an ASS!", "ass"), ("Free-Nitro", "free nitro"),
+                       ("ПРИВЕТ, мир", "привет"), ("DON'T", "don't"),
+                       ("C++20", "c++"), ("look🍆here", "🍆")]:
+    assert rules.find(text) == expected
+assert clip("ab😀c", 3) == "ab…"
+
+host = "127.0.0.1:" + sys.argv[1]
+cfg = config(sys.argv[3])
+client = Client("dummy", "http://" + host)
+gateway = Gateway("dummy", "ws://" + host, bool(cfg))
+asyncio.run(gateway.run(Bot(client, Settings(Path(sys.argv[2])), cfg)))

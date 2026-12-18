@@ -2,16 +2,24 @@
 
 [![Test, build and deploy botRD](https://github.com/nulllexx/botRD/actions/workflows/deploy.yml/badge.svg)](https://github.com/nulllexx/botRD/actions/workflows/deploy.yml)
 
-A Discord forum, moderation and application bot running on Python 3.14 with one asyncio event loop.
+A Discord forum, moderation and application bot compiled with Codon 0.20.9. The bot uses native Codon asyncio and JSON, with libcurl for REST and WebSocket traffic. The runtime image contains no Python interpreter.
 
 ## Run locally
 
 Enable Message Content Intent in the Discord developer portal. Set `DISCORD_TOKEN` in the environment or in a local `.env` file using `.env.example` as a template.
 
+Build from the repository root with Codon 0.20.9 on Linux, Make, a C++ linker and libcurl development files. Check that `curl --version` lists both `ws` and `wss`. The Docker build uses Ubuntu 26.04 on x86-64 and checks for WebSocket support.
+
 ```sh
-python3.14 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m botrd
+make
+./target/botrd
+```
+
+Run the binary from the project root so it can read `botrd/commands.json` and `botrd/community.json`. To use Docker with a local `.env` file instead, run
+
+```sh
+docker build -t botrd .
+docker run --rm --env-file .env -e DATA_FILE=/data/data.json -v botrd-data:/data botrd
 ```
 
 ## Commands
@@ -53,10 +61,10 @@ Settings are stored in `data.json` in the folder you run the bot from. Set `DATA
 
 - **Tags and title** are checked as soon as Discord reports the new post, without contacting Discord again. Posts caught this way are deleted in a single request.
 - **The post body** comes in over the bot's live connection to Discord. The bot pairs each new thread with its starter message. If the body hasn't arrived within 1 second, the bot fetches it from Discord instead.
-- **Network usage** stays low with a shared HTTP session and a five-connection limit including the gateway. Idle HTTPS connections can expire. The next request then opens a new connection.
+- **Network usage** stays low with four reusable REST sessions and a separate gateway connection. The adapter in `botrd/curl.codon` uses libcurl multi so the gateway can keep sending heartbeats during REST requests. Idle HTTPS connections can expire. The next request then opens a new connection.
 - **Blocklists** use cached tag lookups and a prefix tree for words and phrases. Symbol entries use substring searches, so their cost grows with the number of symbol entries.
 - **Commands** are only re-registered with Discord when their definitions change.
-- **Memory** is limited to 64 MiB by Compose. The bot uses msgspec to skip unused event fields and leaves ordinary message content undecoded. It caches up to 512 early starter messages and 1,000 DM channel IDs.
+- **Memory** is limited to 64 MiB by Compose. The bot parses gateway messages with Codon JSON and caches up to 512 early starter messages and 1,000 DM channel IDs.
 
 ## Deploy
 
@@ -74,4 +82,12 @@ To update the secret, prepare the JSON outside the repository and run `base64 -w
 
 ## Tests
 
-`.venv/bin/python -m unittest discover -s tests` runs the moderation, settings, command and transport tests. The HTTP and WebSocket tests use loopback servers and require no Discord credentials.
+Run `docker build --target test .` to use the same toolchain as CI. To test locally with Codon installed, run
+
+```sh
+python3.14 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+make test PYTHON=.venv/bin/python
+```
+
+Python runs the loopback Discord simulator and the deployment token check. The tests compile a Codon driver that uses dummy credentials and connects only to the local simulator. They also exercise the production executable with invalid startup inputs.

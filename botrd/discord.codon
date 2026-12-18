@@ -1,0 +1,189 @@
+import asyncio
+import json
+import random
+from json import JSON
+from time import monotonic
+from curl import Session, _escape, curl_easy_setopt, curl_easy_perform
+
+def obj(**fields):
+    result = JSON.object()
+    for key, value in fields.items():
+        result[key] = value
+    return result
+
+def string(data, key, default=""):
+    value = data.get(key)
+    return default if value.is_null() else value.as_str()
+
+class DiscordError(Exception):
+    status: int
+
+    def __init__(self, status: int, message: str):
+        super().__init__(f"Discord HTTP {status} — {message}")
+        self.status = status
+
+class Client:
+    pool: List[Session]
+    base: str
+
+    def __init__(self, token: str, base: str):
+        self.base = base
+        self.pool = [Session(headers={"Authorization": "Bot " + token},
+                             follow_redirects=False, timeout=20.0,
+                             user_agent="DiscordBot (https://github.com, 3.0)") for _ in range(4)]
+
+    async def api(self, method: str, path: str, body: JSON = JSON(), reason: str = ""):
+        headers = {"Content-Type": "application/json"}
+        payload = "" if body.is_null() else json.dumps(body, ensure_ascii=False)
+        for attempt in range(4):
+            while not self.pool:
+                await asyncio.sleep(0.01)
+            session = self.pool.pop()
+            try:
+                if reason:
+                    headers["X-Audit-Log-Reason"] = _escape(session._h, reason)
+                response = await session.request(method, self.base + path, headers=headers, data=payload)
+            finally:
+                self.pool.append(session)
+            status = response.status
+            if 200 <= status < 300:
+                return response.json() if response.content else JSON()
+            try:
+                error = response.json()
+                if not error.is_object():
+                    error = obj()
+            except ValueError:
+                error = obj()
+            if status != 429 or attempt == 3:
+                raise DiscordError(status, string(error, "message", "Request failed"))
+            await asyncio.sleep(min(600.0, error.get("retry_after", 1).as_float()) + 0.05)
+        raise ValueError("Retry limit reached")
+
+# libcurl's curl_ws_frame and curl_ws_* API (LP64).
+@tuple
+class Frame:
+    age: i32
+    flags: i32
+    offset: int
+    left: int
+    size: int
+
+from C import curl_ws_recv(cobj, cobj, int, Ptr[int], Ptr[cobj]) -> i32
+from C import curl_ws_send(cobj, cobj, int, Ptr[int], int, i32) -> i32
+
+def send(handle, packet):
+    data = json.dumps(packet).encode()
+    sent = 0
+    rc = curl_ws_send(handle, data._ptr.as_byte(), len(data), __ptr__(sent), 0, i32(1))
+    if int(rc) or sent != len(data):
+        raise IOError("Gateway send failed")
+
+def disconnect(handle):
+    sent = 0
+    curl_ws_send(handle, b"\x0f\xa0"._ptr.as_byte(), 2, __ptr__(sent), 0, i32(8))
+    return 4000
+
+class Gateway:
+    token: str
+    url: str
+    resume: str
+    session: str
+    seq: JSON
+    intents: int
+
+    def __init__(self, token: str, url: str, community: bool):
+        self.token, self.url = token, url
+        self.resume, self.session = "", ""
+        self.seq = JSON()
+        self.intents = 1 | (1 << 9) | (1 << 15)
+        if community:
+            self.intents |= (1 << 10) | (1 << 12)
+
+    async def connection(self, bot, handle):
+        url = (self.resume or self.url).rstrip("/") + "/?v=10&encoding=json"
+        curl_easy_setopt(handle, i32(10002), url.c_str())
+        curl_easy_setopt(handle, i32(141), 2)  # CURLOPT_CONNECT_ONLY, WebSocket upgrade
+        curl_easy_setopt(handle, i32(156), 15000)
+        curl_easy_setopt(handle, i32(155), 20000)
+        if int(curl_easy_perform(handle)):
+            raise IOError("Gateway handshake failed")
+        deadline = monotonic() + 20
+        interval = 0.0
+        acked = True
+        buf = Ptr[u8](65536)
+        chunks = List[bytes]()
+        size = 0
+        while True:
+            if monotonic() >= deadline:
+                if not interval or not acked:
+                    return disconnect(handle)
+                send(handle, obj(op=1, d=self.seq))
+                acked = False
+                deadline = monotonic() + interval
+            n = 0
+            meta = cobj()
+            rc = int(curl_ws_recv(handle, buf.as_byte(), 65536, __ptr__(n), __ptr__(meta)))
+            if rc == 81:  # CURLE_AGAIN
+                await asyncio.sleep(0.025)
+                continue
+            if rc or not meta:
+                return 1006
+            frame = Ptr[Frame](meta)[0]
+            flags = int(frame.flags)
+            if flags & 8:
+                return int(buf[0]) * 256 + int(buf[1]) if n >= 2 else 1006
+            if flags & (16 | 64):
+                continue
+            size += n
+            if size > 16 << 20 or flags & 2:
+                return disconnect(handle)
+            chunk = Ptr[u8](max(1, n))
+            bytes.memcpy(chunk, buf, n)
+            chunks.append(bytes(chunk, n))
+            if frame.left or flags & 4:
+                continue
+            event = json.loads(b"".join(chunks).decode())
+            chunks.clear()
+            size = 0
+            if not event.get("s").is_null():
+                self.seq = event["s"]
+            op, data = int(event["op"]), event.get("d")
+            if op == 0:
+                name = string(event, "t")
+                if name == "READY":
+                    self.session = string(data, "session_id")
+                    self.resume = string(data, "resume_gateway_url")
+                asyncio.create_task(bot.dispatch(name, data))
+                await asyncio.sleep(0.0)
+            elif op == 1:
+                send(handle, obj(op=1, d=self.seq))
+            elif op == 7 or op == 9:
+                if op == 9 and not data:
+                    self.resume = ""
+                return disconnect(handle)
+            elif op == 10:
+                interval = data["heartbeat_interval"].as_float() / 1000.0
+                deadline = monotonic() + random.random() * interval
+                if self.resume:
+                    send(handle, obj(op=6, d=obj(token=self.token, session_id=self.session, seq=self.seq)))
+                else:
+                    self.seq = JSON()
+                    props = obj(os="linux", browser="botrd", device="botrd")
+                    send(handle, obj(op=2, d=obj(token=self.token, intents=self.intents, properties=props)))
+            elif op == 11:
+                acked = True
+
+    async def run(self, bot):
+        while True:
+            try:
+                with Session() as ws:
+                    code = await self.connection(bot, ws._h)
+            except Exception as exc:
+                print("Gateway connection failed", exc)
+                code = 1006
+            if code in (4004, 4010, 4011, 4012, 4013, 4014):
+                raise ValueError(f"Fatal gateway close {code}. Check bot token and intents.")
+            if code in (4007, 4009):
+                self.resume = ""
+            print("Gateway closed", code, "reconnecting")
+            await asyncio.sleep(random.uniform(1.0, 5.0))

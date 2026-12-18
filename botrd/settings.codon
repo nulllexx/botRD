@@ -1,0 +1,160 @@
+import json
+import unicodedata
+from pathlib import Path
+from json import JSON
+from discord import obj, string
+
+def config(secret):
+    if not secret:
+        return obj()
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    raw = Ptr[u8](len(secret))
+    bits, count, size = 0, 0, 0
+    data = secret.rstrip("=")
+    if len(secret) % 4 or len(secret) - len(data) > 2:
+        raise ValueError("Invalid padding")
+    for ch in data:
+        value = alphabet.index(ch)
+        bits = (bits << 6) | value
+        count += 6
+        if count >= 8:
+            count -= 8
+            raw[size] = u8((bits >> count) & 255)
+            size += 1
+    cfg = json.loads(bytes(raw, size).decode())
+    for key in ["GUILD_ID", "STAFF_TEAM_ROLE_ID", "MOD_ROLE_ID", "APPLICATION_REVIEWER_ROLE_ID",
+                "MOD_LOG_CHANNEL_ID", "APPLICATION_PANEL_CHANNEL_ID", "APPLICATION_REVIEW_CHANNEL_ID",
+                "APPLICATION_ACCEPTED_CHANNEL_ID", "APPLICATION_REJECTED_CHANNEL_ID", "FORUM_CHANNEL_ID"]:
+        value = string(cfg, key)
+        if not value.isascii() or not value.isdigit() or not value.strip("0"):
+            raise ValueError("Invalid ID")
+    for key in ["ACCEPTED_TAG_NAME", "DENIED_TAG_NAME", "STAR_EMOJI"]:
+        if not string(cfg, key).strip():
+            raise ValueError("Missing name")
+    if int(cfg["REQUIRED_STARS"]) < 1:
+        raise ValueError("Invalid threshold")
+    return cfg
+
+def tokens(text):
+    start = 0
+    for i, c in enumerate(text):
+        if not (c.isalnum() or c == "_"):
+            if start < i:
+                yield text[start:i]
+            start = i + 1
+    if start < len(text):
+        yield text[start:]
+
+class Matcher:
+    symbols: List[str]
+    edges: Dict[Tuple[int, str], int]
+    matches: Dict[int, str]
+
+    def __init__(self, words):
+        self.symbols = List[str]()
+        self.edges = Dict[Tuple[int, str], int]()
+        self.matches = Dict[int, str]()
+        for word in words:
+            lower = word.lower()
+            if any(not (c.isspace() or c == "\ufeff" or unicodedata.category(c)[0] in "LNP")
+                   for c in word):
+                self.symbols.append(lower)
+                continue
+            node = 0
+            for part in tokens(lower):
+                node = self.edges.setdefault((node, part), len(self.edges) + 1)
+            if node:
+                self.matches[node] = word
+
+    def find(self, text):
+        lower = text.lower()
+        for symbol in self.symbols:
+            if symbol in lower:
+                return symbol
+        parts = list(tokens(lower))
+        for i in range(len(parts)):
+            node = 0
+            for j in range(i, len(parts)):
+                node = self.edges.get((node, parts[j]), 0)
+                if not node:
+                    break
+                if node in self.matches:
+                    return self.matches[node]
+        return ""
+
+def units(text):
+    return sum(2 if ord(c) > 65535 else 1 for c in text)
+
+def clip(text, limit):
+    if len(text) * 2 <= limit:
+        return text
+    size, end = 0, 0
+    for i, c in enumerate(text):
+        size += 2 if ord(c) > 65535 else 1
+        if size < limit:
+            end = i + 1
+        if size > limit:
+            return text[:end] + "…"
+    return text
+
+class Blocklist:
+    words: List[str]
+    tags: Dict[str, str]
+    matcher: Matcher
+
+    def __init__(self, data: JSON = obj()):
+        words = data.get("words", JSON.array())
+        tags = data.get("tags", JSON.array())
+        if not words.is_array() or not tags.is_array():
+            raise ValueError("Blocklist words and tags must be arrays")
+        self.words = [v.as_str() for v in words.values()]
+        self.tags = {t["id"].as_str(): string(t, "name") for t in tags.values()}
+        self.matcher = Matcher(self.words)
+
+    def encode(self):
+        return obj(words=self.words, tags=[obj(id=k, name=v) for k,v in self.tags.items()])
+
+class Guild:
+    forum_id: str
+    role_id: str
+    phase: int
+    lists: Dict[str, Blocklist]
+
+    def __init__(self, data: JSON = obj()):
+        self.forum_id = string(data, "forumId")
+        self.role_id = string(data, "roleId")
+        self.phase = int(data.get("phase", 0))
+        if self.phase not in (0, 1, 2):
+            raise ValueError("Unknown phase")
+        lists = data.get("lists", obj())
+        self.lists = {key: Blocklist(lists.get(key, obj())) for key in ["1", "2"]}
+
+    def encode(self):
+        return obj(forumId=self.forum_id, roleId=self.role_id, phase=self.phase,
+                   lists={k:v.encode() for k,v in self.lists.items()})
+
+class Settings:
+    path: Path
+    guilds: Dict[str, Guild]
+    commands_hash: str
+    community_hash: str
+
+    def __init__(self, path: Path):
+        self.path = path
+        try:
+            raw = json.loads(path.read_text())
+        except FileNotFoundError:
+            raw = obj()
+        if "guilds" not in raw:
+            raw = obj(guilds=raw)
+        self.guilds = {gid: Guild(data) for gid,data in raw["guilds"].items()}
+        self.commands_hash = string(raw, "commandsHash")
+        self.community_hash = string(raw, "communityHash")
+
+    def save(self):
+        tmp = Path(str(self.path) + ".tmp")
+        data = obj(guilds={k:v.encode() for k,v in self.guilds.items()}, commandsHash=self.commands_hash)
+        if self.community_hash:
+            data["communityHash"] = self.community_hash
+        tmp.write_text(json.dumps(data))
+        tmp.replace(self.path)

@@ -1,75 +1,65 @@
-import asyncio
 import json
-import logging
 from pathlib import Path
-
-from .settings import Guild, Matcher, Tag, clip
+from state import Bot, NO_MENTIONS
+from settings import Guild, Matcher, clip
+from discord import JSON, obj, string
 
 READ = (1 << 10) | (1 << 16)
 WRITE = (1 << 11) | (1 << 38) | (1 << 6)
-NO_MENTIONS = {"parse": []}
+
 
 
 def command_hash(app_id, commands):
     # Keep the existing registration fingerprint across upgrades.
     data = json.dumps(commands, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    value = 0xcbf29ce484222325
+    value = -3750763034362895579
     for byte in data.encode():
-        value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
-    return f"{app_id}:{value:016x}"
+        value = (value ^ int(byte)) * 0x100000001b3
+    return app_id + ":" + "".join("0123456789abcdef"[(value >> shift) & 15] for shift in range(60, -1, -4))
 
 
 def display(values):
     return ", ".join(f"`{v}`" for v in values) or "_none_"
 
 
-class Commands:
-    def __init__(self, api, settings, path, config=None):
-        self.config = config
-        self.api = api
-        self.settings = settings
-        self.path = path
-        self.forums = {}
-        self.matchers = {}
-        self.locks = {}
-
+@extend
+class Bot:
     async def register(self, app_id):
-        commands = json.loads(Path(__file__).with_name("commands.json").read_bytes())
+        commands = json.loads(Path("botrd/commands.json").read_text())
         fingerprint = command_hash(app_id, commands)
         if self.settings.commands_hash != fingerprint:
-            await self.api("PUT", f"/applications/{app_id}/commands", commands)
+            await self.client.api("PUT", f"/applications/{app_id}/commands", commands)
             self.settings.commands_hash = fingerprint
-            self.settings.save(self.path)
+            self.settings.save()
             print("Slash commands registered")
-
-    def matcher(self, gid, guild):
-        key = gid, str(guild.phase)
-        if key not in self.matchers:
-            self.matchers[key] = Matcher(guild.lists[key[1]])
-        return self.matchers[key]
-
-    def tags(self, guild):
-        forum = self.forums.get(guild.forum_id)
-        return forum.tags if forum else {}
+        if self.gid:
+            local = json.loads(Path("botrd/community.json").read_text())
+            fingerprint = command_hash(app_id, [JSON(self.gid), local])
+            if self.settings.community_hash != fingerprint:
+                for command in local.values():
+                    await self.client.api("POST", f"/applications/{app_id}/guilds/{self.gid}/commands", command)
+                self.settings.community_hash = fingerprint
+                self.settings.save()
 
     def describe(self, guild, phase):
         rules = guild.lists[phase]
-        live = self.tags(guild)
-        tags = display(live.get(t.id, t.name) for t in rules.tags)
+        live = self.tags(guild.forum_id)
+        tags = display(live.get(k, v) for k,v in rules.tags.items())
         return f"**Phase {phase}** — words: {display(rules.words)} · tags: {tags}"
 
     async def access(self, guild, phase, who):
         path = f"/channels/{guild.forum_id}"
-        forum = self.forums.get(guild.forum_id)
-        if forum is None or forum.overwrites is None:
-            channel = await self.api("GET", path)
-            overwrites = channel["permission_overwrites"]
-        else:
-            overwrites = forum.overwrites
+        channel = self.forums.get(guild.forum_id, obj())
+        if channel.get("permission_overwrites").is_null():
+            channel = await self.client.api("GET", path)
         role = guild.role_id
-        current = next((o for o in overwrites if o["id"] == role), {})
-        allow = int(current.get("allow", 0)) | READ
-        deny = int(current.get("deny", 0)) & ~READ
+        current = obj()
+        for item in channel["permission_overwrites"].values():
+            if string(item, "id") == role:
+                current = item
+                break
+        allow = int(string(current, "allow", "0")) | READ
+        deny = int(string(current, "deny", "0")) & ~READ
         if phase:
             allow |= WRITE
             deny &= ~WRITE
@@ -78,29 +68,28 @@ class Commands:
             allow &= ~WRITE
             deny |= WRITE
             reason = f"Closed by {who}"
-        body = {"type": 0, "allow": str(allow), "deny": str(deny)}
-        await self.api("PUT", f"{path}/permissions/{role}", body, reason)
+        body = obj(type=0, allow=str(allow), deny=str(deny))
+        await self.client.api("PUT", f"{path}/permissions/{role}", body, reason)
 
     def choices(self, guild, sub, opts):
-        if not guild or opts.get("phase") not in (1, 2):
-            return []
-        rules = guild.lists[str(opts["phase"])]
+        phase = opts.get("phase", "")
+        result = List[JSON]()
+        if phase not in guild.lists:
+            return result
+        rules = guild.lists[phase]
         query = opts.get("value", "").lower()
-        if opts.get("type") == "tag":
-            live = self.tags(guild)
+        items = List[Tuple[str, str]]()
+        if opts.get("type", "") == "tag":
+            live = self.tags(guild.forum_id)
             if sub == "add":
-                blocked = {t.id for t in rules.tags}
-                items = ((name, key) for key, name in live.items() if key not in blocked)
+                items = [(v,k) for k,v in live.items() if k not in rules.tags]
             else:
-                items = ((live.get(t.id, t.name), t.id) for t in rules.tags)
-        elif sub == "remove" and opts.get("type") == "word":
-            items = ((w, w) for w in rules.words if len(w) <= 100)
-        else:
-            return []
-        result = []
+                items = [(live.get(k,v), k) for k,v in rules.tags.items()]
+        elif sub == "remove" and opts.get("type", "") == "word":
+            items = [(w,w) for w in rules.words if len(w) <= 100]
         for name, value in items:
             if query in name.lower():
-                result.append({"name": name, "value": value})
+                result.append(obj(name=name, value=value))
                 if len(result) == 25:
                     break
         return result
@@ -111,24 +100,26 @@ class Commands:
         if opts["type"] == "word":
             words = [w.strip() for w in value.split(",") if w.strip()]
             if sub == "add":
-                rules.words = list(dict.fromkeys(rules.words + words))
+                for word in words:
+                    if word not in rules.words:
+                        rules.words.append(word)
             else:
                 removed = set(words)
                 rules.words = [w for w in rules.words if w.lower() not in removed]
         else:
-            live = self.tags(guild)
+            live = self.tags(guild.forum_id)
             if sub == "add":
                 for key, name in live.items():
                     if key == value or name.lower() == value:
-                        if all(t.id != key for t in rules.tags):
-                            rules.tags.append(Tag(key, name))
+                        rules.tags[key] = name
                         break
                 else:
                     return f"No tag `{value}` in <#{guild.forum_id}>. Available: {display(live.values())}"
             else:
-                rules.tags = [t for t in rules.tags if t.id != value
-                              and live.get(t.id, t.name).lower() != value]
-        return None
+                rules.tags = {k:v for k,v in rules.tags.items() if k != value
+                              and live.get(k,v).lower() != value}
+        rules.matcher = Matcher(rules.words)
+        return ""
 
     def help_text(self, gid):
         sections = [
@@ -142,11 +133,11 @@ class Commands:
             "`/status` — Show the forum settings and both blocklists.",
             "`/blocklist add` or `/blocklist remove` — Edit words or tags for a phase.",
         ]
-        if self.config and gid == self.config.guild_id:
+        if self.gid and gid == self.gid:
             sections.extend([
                 "",
                 "**Applications**",
-                f"Choose Staff or Developer in <#{self.config.application_panel_channel_id}> "
+                f"Choose Staff or Developer in <#{self.setting('APPLICATION_PANEL_CHANNEL_ID')}> "
                 "and answer by DM. Type `cancel` to stop.",
                 "`/setupapplications` — Post the application panel (administrators).",
                 "",
@@ -162,13 +153,12 @@ class Commands:
             return self.help_text(gid)
         guild = self.settings.guilds.setdefault(gid, Guild())
         forum, role = guild.forum_id, guild.role_id
-        phase = str(opts.get("phase"))
+        phase = opts.get("phase", "")
         if name == "setup":
-            changed = forum and forum != opts["forum"]
+            changed = bool(forum) and forum != opts["forum"]
             if changed:
                 for key, rules in guild.lists.items():
                     rules.tags.clear()
-                    self.matchers.pop((gid, key), None)
             guild.forum_id = opts["forum"]
             guild.role_id = opts["role"]
             guild.phase = 0
@@ -195,35 +185,40 @@ class Commands:
             error = self.edit(guild, phase, sub, opts)
             if error:
                 return error
-            self.matchers.pop((gid, phase), None)
             result = "Updated.\n" + self.describe(guild, phase)
         else:
             return "Unknown command."
-        self.settings.save(self.path)
+        self.settings.save()
         return result
 
     async def interaction(self, event):
-        gid = event.get("guild_id")
-        if not gid or event["type"] not in (2, 4):
+        gid = string(event, "guild_id")
+        kind = int(event["type"])
+        if not gid or kind not in (2, 4):
             return
         data = event["data"]
-        options = data.get("options", [])
-        sub = None
-        if options and options[0]["type"] == 1:
-            sub = options[0]["name"]
-            options = options[0].get("options", [])
-        opts = {item["name"]: item.get("value") for item in options}
-        path = f"/interactions/{event['id']}/{event['token']}/callback"
-        if event["type"] == 4:
-            choices = self.choices(self.settings.guilds.get(gid), sub, opts)
-            await self.api("POST", path, {"type": 8, "data": {"choices": choices}})
+        options = data.get("options", JSON.array())
+        sub = ""
+        if options and int(options[0]["type"]) == 1:
+            sub = string(options[0], "name")
+            options = options[0].get("options", JSON.array())
+        opts = Dict[str, str]()
+        for item in options.values():
+            value = item.get("value")
+            opts[string(item, "name")] = value.as_str() if value.is_str() else str(value)
+        path = f"/interactions/{string(event,'id')}/{string(event,'token')}/callback"
+        if kind == 4:
+            choices = self.choices(self.settings.guilds.get(gid, Guild()), sub, opts)
+            await self.client.api("POST", path, obj(type=8, data=obj(choices=choices)))
             return
-        who = event.get("member", {}).get("user", {}).get("username", "unknown")
+        who = string(event.get("member", obj()).get("user", obj()), "username", "unknown")
+        await self.acquire(gid)
         try:
-            async with self.locks.setdefault(gid, asyncio.Lock()):
-                result = await self.command(gid, who, data["name"], sub, opts)
+            result = await self.command(gid, who, string(data,"name"), sub, opts)
         except Exception as exc:
-            logging.exception("Command failed")
-            result = f"Failed: {exc}"
-        reply = {"content": clip(result, 2000), "flags": 64, "allowed_mentions": NO_MENTIONS}
-        await self.api("POST", path, {"type": 4, "data": reply})
+            print("Command failed", exc)
+            result = "Command failed. Check bot permissions and server configuration."
+        finally:
+            self.busy.discard(gid)
+        reply = obj(content=clip(result, 2000), flags=64, allowed_mentions=NO_MENTIONS)
+        await self.client.api("POST", path, obj(type=4, data=reply))

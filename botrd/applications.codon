@@ -1,0 +1,185 @@
+import asyncio
+from datetime import datetime
+from time import time
+from state import Bot, NO_MENTIONS, wait_for
+from questions import QUESTIONS
+from settings import clip, units
+from discord import JSON, obj, string
+
+def field(name, value):
+    return obj(name=name, value=value, inline=False)
+
+def row(*components):
+    return [obj(type=1, components=list(components))]
+
+BUTTONS = row(obj(type=2, style=3, label="Accept", custom_id="application_accept"),
+              obj(type=2, style=4, label="Reject", custom_id="application_reject"))
+
+def timestamp(minutes=0):
+    return datetime.utcfromtimestamp(time() + minutes * 60).isoformat() + "Z"
+
+def roles(member):
+    return [r.as_str() for r in member.get("roles", JSON.array()).values()]
+
+def authorized(member, role=""):
+    return bool(int(string(member, "permissions", "0")) & 8) or role in roles(member)
+
+CONTROLS = {"application_select", "application_accept", "application_reject"}
+
+@extend
+class Bot:
+    async def panel(self):
+        options = [obj(label=f"{kind.title()} Application", value=kind, emoji=obj(name=emoji))
+                   for kind, emoji in (("staff", "👥"), ("developer", "💻"))]
+        menu = obj(type=3, custom_id="application_select", options=options,
+                    placeholder="Choose an application...")
+        embed = obj(title="Staff & Developer Applications", color=0x3498DB,
+                     description="Choose a team below and complete your application by DM.")
+        await self.client.api("POST", f"/channels/{self.setting('APPLICATION_PANEL_CHANNEL_ID')}/messages",
+                       obj(embeds=[embed], components=row(menu)))
+        return "Application panel posted."
+
+    async def handle(self, event):
+        custom = event["data"]["custom_id"].as_str()
+        member = event["member"]
+        user = member["user"]["id"].as_str()
+        if custom == "application_select":
+            if event["channel_id"].as_str() != self.setting('APPLICATION_PANEL_CHANNEL_ID'):
+                return "Please use the current application panel."
+            kind = event["data"]["values"][0].as_str()
+            if kind not in QUESTIONS:
+                return "Unknown application type."
+            if user in self.active:
+                return "Finish or cancel your current application first."
+            self.active.add(user)
+            try:
+                await self.dm(user, f"Welcome to the **{kind.title()} Application**! "
+                                  "Answer each question within 10 minutes. Type `cancel` to stop.")
+            except Exception:
+                self.active.discard(user)
+                return "Please enable DMs and try again."
+            asyncio.create_task(self.ask(user, kind))
+            return "Check your DMs to begin."
+        if (event["channel_id"].as_str() != self.setting('APPLICATION_REVIEW_CHANNEL_ID')
+                or not authorized(member, self.setting('APPLICATION_REVIEWER_ROLE_ID'))):
+            return "You are not authorized to review applications here."
+        key = event["message"]["id"].as_str()
+        if key in self.reviewing:
+            return "Another reviewer is processing this application."
+        self.reviewing.add(key)
+        try:
+            return await self.review(key, user, custom == "application_accept")
+        finally:
+            self.reviewing.discard(key)
+
+    def answer(self, message):
+        user = message["author"]["id"].as_str()
+        future = self.pending.get(user)
+        if future and not future.done() and message["channel_id"].as_str() == self.dms.get(user, ""):
+            future.set_result(string(message, "content").strip())
+
+    async def ask(self, user, kind):
+        questions = QUESTIONS[kind]
+        answers = List[JSON]()
+        previous = ""
+        try:
+            for index, (section, question) in enumerate(questions, 1):
+                prefix = f"**{section}**\n" if section != previous else ""
+                previous = section
+                prompt = f"{prefix}**Question {index}/{len(questions)}**\n{question}"
+                while True:
+                    future = asyncio.get_running_loop().create_future(str)
+                    self.pending[user] = future
+                    await self.dm(user, prompt)
+                    answer = await wait_for(future, 600.0, "\x00")
+                    if answer == "\x00":
+                        await self.dm(user, "Application timed out. Start again from the panel.")
+                        return
+                    if answer.lower() == "cancel":
+                        await self.dm(user, "Your application has been cancelled.")
+                        return
+                    if answer:
+                        answers.append(field(f"Q{index}. {question}", clip(answer, 1000)))
+                        break
+                    prompt = "Please provide a text answer."
+            try:
+                await self.submit(user, kind, answers)
+            except Exception:
+                await self.dm(user, "Submission failed. Please contact staff.")
+                raise
+            await self.dm(user, "Application submitted! You will receive a DM after review.")
+        except Exception as exc:
+            print("Application failed", exc)
+        finally:
+            if user in self.pending:
+                del self.pending[user]
+            self.active.discard(user)
+
+    async def submit(self, user, kind, answers):
+        # Keep each embed below Discord's limit, reserving room for the review fields.
+        fields = [field("Applicant", f"<@{user}>"), field("Applicant ID", user),
+                  field("Application Type", kind.title())]
+        pages = [List[JSON]()]
+        size = 0
+        for item in answers:
+            length = units(string(item, "name") + string(item, "value"))
+            if size + length > 5000:
+                pages.append(List[JSON]())
+                size = 0
+            pages[-1].append(item)
+            size += length
+        title = f"{kind.title()} Application"
+        path = f"/channels/{self.setting('APPLICATION_REVIEW_CHANNEL_ID')}/messages"
+        for index, page in enumerate(pages[:-1], 1):
+            embed = obj(title=f"{title} | Part {index}", fields=fields[:3] + page)
+            sent = await self.client.api("POST", path, obj(embeds=[embed], allowed_mentions=NO_MENTIONS))
+            link = f"https://discord.com/channels/{self.setting('GUILD_ID')}/{self.setting('APPLICATION_REVIEW_CHANNEL_ID')}/{sent['id'].as_str()}"
+            fields.append(field(f"Part {index}", link))
+        embed = obj(title=f"{title} | New Submission", color=0x3498DB, timestamp=timestamp(),
+                     fields=fields + pages[-1])
+        await self.client.api("POST", path, obj(embeds=[embed], components=BUTTONS,
+                                          allowed_mentions=NO_MENTIONS))
+
+    async def review(self, key, reviewer, accepted):
+        path = f"/channels/{self.setting('APPLICATION_REVIEW_CHANNEL_ID')}/messages"
+        # Re-read the current message to reject stale clicks even after a restart.
+        message = await self.client.api("GET", f"{path}/{key}")
+        original = message["embeds"][0] if message.get("embeds") else obj()
+        if (message["author"]["id"].as_str() != self.me or
+                string(original,"title") not in {f"{k.title()} Application | New Submission" for k in QUESTIONS}):
+            return "Application already processed or invalid."
+        fields = list(original["fields"].values())
+        user = ""
+        for item in fields:
+            if string(item, "name") == "Applicant ID":
+                user = string(item, "value")
+        if not user.isdecimal():
+            return "Invalid applicant ID."
+        decision = "Accepted" if accepted else "Rejected"
+        destination = self.setting('APPLICATION_ACCEPTED_CHANNEL_ID') if accepted else self.setting('APPLICATION_REJECTED_CHANNEL_ID')
+        archive = f"/channels/{destination}/messages"
+        updated = List[JSON]()
+        for item in fields:
+            if item["name"].as_str().startswith("Part "):
+                part_id = item["value"].as_str().rsplit("/", 1)[-1]
+                if not part_id.isdecimal():
+                    return "Invalid application section."
+                part = await self.client.api("GET", f"{path}/{part_id}")
+                if part["author"]["id"].as_str() != self.me:
+                    return "Invalid application section."
+                copied = await self.client.api("POST", archive, obj(embeds=part["embeds"]))
+                item = field(item["name"].as_str(), f"https://discord.com/channels/{self.setting('GUILD_ID')}/{destination}/{copied['id'].as_str()}")
+            updated.append(item)
+        updated.extend([field("Reviewed By", f"<@{reviewer}>"), field("Decision", decision)])
+        embed = obj(title=f"Application | {decision}", color=0x2ECC71 if accepted else 0xE74C3C,
+                     fields=updated, timestamp=timestamp())
+        await self.client.api("POST", archive, obj(embeds=[embed], allowed_mentions=NO_MENTIONS))
+        await self.client.api("PATCH", f"{path}/{key}", obj(embeds=[embed], components=JSON.array()))
+        result = f"Application marked as {decision.lower()}."
+        try:
+            await self.dm(user, f"Your **{original['title'].as_str().split(' | ')[0]}** has been "
+                                    f"**{decision.lower()}** in {self.guild_name}.")
+        except Exception:
+            print("Could not notify applicant")
+            result += " Could not DM the applicant."
+        return result

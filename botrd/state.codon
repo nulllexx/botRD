@@ -1,0 +1,68 @@
+import asyncio
+from json import JSON
+from settings import Settings, clip
+from discord import Client, obj, string
+
+NO_MENTIONS = obj(parse=JSON.array())
+
+class Bot:
+    client: Client
+    settings: Settings
+    cfg: JSON
+    gid: str
+    me: str
+    owner: str
+    guild_name: str
+    admin_roles: Set[str]
+    forums: Dict[str, JSON]
+    early: Dict[str, Tuple[float, str]]
+    waiting: Dict[str, asyncio.Future[str]]
+    dms: Dict[str, str]
+    pending: Dict[str, asyncio.Future[str]]
+    active: Set[str]
+    reviewing: Set[str]
+    busy: Set[str]
+
+    def __init__(self, client: Client, settings: Settings, cfg: JSON):
+        self.client, self.settings, self.cfg = client, settings, cfg
+        self.gid = string(cfg, "GUILD_ID")
+        self.me, self.owner, self.guild_name = "", "", "the server"
+        self.admin_roles = Set[str]()
+        self.forums = Dict[str, JSON]()
+        self.early = Dict[str, Tuple[float, str]]()
+        self.waiting = Dict[str, asyncio.Future[str]]()
+        self.dms = Dict[str, str]()
+        self.pending = Dict[str, asyncio.Future[str]]()
+        self.active, self.reviewing, self.busy = Set[str](), Set[str](), Set[str]()
+
+    def setting(self, key):
+        return string(self.cfg, key)
+
+    def tags(self, forum):
+        channel = self.forums.get(forum, obj())
+        return {string(t,"id"): string(t,"name") for t in channel.get("available_tags", JSON.array()).values()}
+
+    async def dm(self, owner, text):
+        if owner not in self.dms:
+            result = await self.client.api("POST", "/users/@me/channels", obj(recipient_id=owner))
+            if len(self.dms) >= 1000:
+                del self.dms[next(iter(self.dms))]
+            self.dms[owner] = result["id"].as_str()
+        await self.client.api("POST", f"/channels/{self.dms[owner]}/messages",
+                              obj(content=clip(text, 2000), allowed_mentions=NO_MENTIONS))
+
+    async def acquire(self, key):
+        while key in self.busy:
+            await asyncio.sleep(0.01)
+        self.busy.add(key)
+
+def expire(future, fallback):
+    if not future.done():
+        future.set_result(fallback)
+
+async def wait_for(future, delay, fallback):
+    timer = asyncio.get_running_loop().call_later(delay, expire, future, fallback)
+    try:
+        return await future
+    finally:
+        timer.cancel()
