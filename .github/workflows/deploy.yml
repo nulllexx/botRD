@@ -135,10 +135,14 @@ jobs:
           target: "/home/useradmin/botrd/"
           strip_components: 1
 
+      - name: Verify Discord bot token before replacing the container
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+        run: python3 deploy/check_token.py
+
       - name: Deploy to Linux machine via SSH
         uses: appleboy/ssh-action@v1.0.3
         env:
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           BSMP_CONFIG_B64: ${{ secrets.BSMP_CONFIG_B64 }}
           BOTRD_IMAGE: ${{ steps.image.outputs.ref }}
         with:

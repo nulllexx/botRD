@@ -118,7 +118,10 @@ class Discord:
                 logging.warning("Gateway connection failed (%s)", exc)
                 code = 1006
             if code in (4004, 4010, 4011, 4012, 4013, 4014):
-                hint = " Enable Message Content Intent." if code == 4014 else ""
+                hint = {
+                    4004: " Discord rejected DISCORD_TOKEN. Check the current bot token in Actions secrets.",
+                    4014: " Enable Message Content Intent.",
+                }.get(code, "")
                 raise SystemExit(f"Fatal gateway close {code}.{hint}")
             if code in (4007, 4009):
                 self.resume = None
