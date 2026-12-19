@@ -1,9 +1,10 @@
 PYTHON ?= python3
 SOURCES := $(wildcard botrd/*.codon)
 
-target/botrd: $(SOURCES)
+# The deploy host may lack CPU instructions available on the CI runner.
+target/botrd: $(SOURCES) Makefile
 	mkdir -p target
-	codon build -release -l curl botrd/main.codon -o $@
+	codon build -release --disable-native -l curl botrd/main.codon -o $@
 
 target/driver: $(SOURCES) tests/driver.codon
 	mkdir -p target

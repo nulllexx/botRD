@@ -184,16 +184,22 @@ jobs:
             # The bot serves nothing to probe, so wait for it to log in to Discord instead.
             # Fail the deploy, with the logs, if it doesn't.
             for i in $(seq 1 30); do
+              state="$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' botrd)"
+              if [ "$state" != "running 0" ]; then
+                echo "::error::botRD is not staying up (state: $state)"
+                # Restarting resets State.ExitCode. Read the previous exit from Docker's events.
+                id="$(docker inspect -f '{{.Id}}' botrd)"
+                docker events --since 2m --until "$(date +%s.%N)" --filter "container=$id" \
+                  --filter event=die --filter event=oom \
+                  --format 'botRD {{.Action}} exitCode={{index .Actor.Attributes "exitCode"}}' || true
+                docker logs --tail 50 botrd
+                exit 1
+              fi
               if docker logs botrd 2>&1 | grep -q '^Logged in as '; then
                 docker logs botrd 2>&1 | grep '^Logged in as '
                 echo "botRD is up"
                 exit 0
               fi
-              state="$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' botrd)"
-              case "$state" in
-                "running 0") ;;
-                *) echo "::error::botRD is not staying up (state: $state)"; docker logs --tail 50 botrd; exit 1 ;;
-              esac
               sleep 1
             done
             echo "::error::botRD did not log in to Discord within 30s"
