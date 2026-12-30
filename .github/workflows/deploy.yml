@@ -1,4 +1,7 @@
-name: Test, build and deploy botRD
+name: botRD CI and release
+
+# The LAN deployment service pulls successful main revisions by SHA.
+# Set LEGACY_LINUX_DEPLOY to true only when reverting to the old server.
 
 # Pushes: tests run on every branch; only main builds the image and deploys.
 # Manual runs (Actions → "Run workflow"): test, build and deploy the chosen branch,
@@ -89,7 +92,7 @@ jobs:
     needs: build-and-push
     # Runs after a successful build, or on its own for a manual redeploy (build is skipped then).
     if: >-
-      !cancelled() && (
+      vars.LEGACY_LINUX_DEPLOY == 'true' && !cancelled() && (
         needs.build-and-push.result == 'success' ||
         (github.event_name == 'workflow_dispatch' && inputs.image_tag != '')
       )
