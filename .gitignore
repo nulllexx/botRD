@@ -6,3 +6,5 @@ data.json.tmp
 .venv/
 __pycache__/
 *.pyc
+
+/botrd-macos-arm64.tar.gz

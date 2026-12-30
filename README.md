@@ -91,3 +91,9 @@ make test PYTHON=.venv/bin/python
 ```
 
 Python runs the loopback Discord simulator and the deployment token check. The tests compile a Codon driver that uses dummy credentials and connects only to the local simulator. They also exercise the production executable with invalid startup inputs.
+
+## Apple silicon release
+
+Run `bash scripts/build-macos.sh` on an ARM64 Mac with the prerequisites below to create `botrd-macos-arm64.tar.gz`. The Apple silicon build workflow also publishes this archive on main pushes and manual runs. Extract it with `tar -xzf botrd-macos-arm64.tar.gz` in a fresh directory. Linux Docker deployment remains independent.
+
+Install Homebrew curl with WebSocket support on the build and runtime machines. Use Python 3.13 and Xcode command line tools to build. The script downloads the verified ARM64 Codon 0.20.9 compiler and bundles its runtime libraries. Run ./botrd-bin from the extracted directory with DISCORD_TOKEN and an external DATA_FILE.
